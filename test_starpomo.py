@@ -98,13 +98,119 @@ class StarPomoTest(unittest.TestCase):
 
     def test_all_formations_and_long_breaks(self):
         s = sp.initial()
-        for n in range(1,14):
+        for n in range(1,66):
             sp.toggle(s,0)
             sp.settle(s,1500)
             self.assertEqual(s["clock"]["phase"],"short" if n%4 else "long")
-            self.assertEqual(sp.stage_for(s["sessions"]),1 if n<4 else 2 if n<12 else 3)
-            sp.skip_break(s,1600)
-        self.assertEqual(s["sessions"],13)
+            self.assertEqual(sp.stage_for(s["sessions"]),sum(n>=t for t in (1,4,6,9,12,24,40,64)))
+            sp.skip_phase(s,1600)
+        self.assertEqual(s["sessions"],65)
+
+    def test_live_edit_preserves_elapsed_and_task(self):
+        s=sp.initial()
+        sp.add_task(s,"Lab")
+        sp.configure(s,{"focus":60},0)
+        sp.toggle(s,100)
+        sp.configure(s,{"focus":30},700)
+        c=s["clock"]
+        self.assertEqual((c["due"], c["duration"], c["task"]),(1900,1800,1))
+        self.assertEqual(sp.remaining(c,700),1200)
+        sp.toggle(s,760.25)
+        sp.configure(s,{"focus":35},2000)
+        self.assertAlmostEqual(c["left"],1439.75)
+        self.assertEqual(c["status"],"paused")
+        sp.toggle(s,4000)
+        sp.settle(s,5439.75)
+        self.assertEqual(s["seconds"],2100)
+        self.assertEqual(s["tasks"][0]["sessions"],1)
+        sp.toggle(s,5500)
+        sp.configure(s,{"short":2},5510)
+        self.assertEqual(s["clock"]["due"],5620)
+
+    def test_edit_below_elapsed_requires_confirmation(self):
+        s=sp.initial()
+        sp.toggle(s,0)
+        before=json.dumps(s)
+        with self.assertRaises(sp.WouldFinish):
+            sp.configure(s,{"focus":10},650)
+        self.assertEqual(before,json.dumps(s))
+        sp.configure(s,{"focus":10},650,finish=True)
+        self.assertEqual((s["sessions"],s["seconds"]),(1,600))
+        self.assertEqual(s["clock"]["phase"],"short")
+
+    def test_ui_skip_never_gives_credit(self):
+        for k in ("a","A","ENTER"," ","n","ESC"," ","n"):
+            self.ui.key(k,self.store.read())
+        self.assertEqual(self.ui.screen,"skip")
+        self.ui.key("y",self.store.read())
+        self.assertEqual(self.store.read()["clock"]["phase"],"short")
+        self.ui.key("n",self.store.read())
+        s=self.store.read()
+        self.assertEqual(s["clock"]["phase"],"focus")
+        self.assertEqual((s["sessions"],s["cycle"],s["tasks"][0]["sessions"],s["days"]),(0,0,0,{}))
+
+    def test_clock_change_while_skip_prompt_open(self):
+        self.ui.key(" ",self.store.read())
+        self.ui.key("n",self.store.read())
+        self.store.change(lambda d,stamp:sp.configure(d,{"focus":45},stamp))
+        self.ui.key("y",self.store.read())
+        c=self.store.read()["clock"]
+        self.assertEqual((c["phase"],c["duration"]),("focus",2700))
+
+    def test_backup_round_trip_does_not_replace_files(self):
+        self.store.change(lambda d,_:sp.add_task(d,"Practice"))
+        dest=self.store.backup(self.path/"saved.sqlite3")
+        with self.assertRaises(FileExistsError):
+            self.store.backup(dest)
+        copy=sp.sqlite3.connect(str(dest))
+        self.addCleanup(copy.close)
+        self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+        self.assertEqual(json.loads(copy.execute("SELECT data FROM observatory").fetchone()[0]),self.store.read())
+
+    def test_daily_comparison_and_streak(self):
+        s=sp.initial()
+        today=date(2026,1,1)
+        self.assertIsNone(sp.compare_day(s,today))
+        s["days"]={"2025-12-30":{"rounds":1,"seconds":1200},
+                   "2025-12-31":{"rounds":1,"seconds":1800}}
+        self.assertEqual(sp.streak(s,today),2)
+        self.assertEqual(sp.compare_day(s,today),-30)
+        s["days"]["2026-01-01"]={"rounds":1,"seconds":3600}
+        self.assertEqual(sp.streak(s,today),3)
+        self.assertEqual(sp.compare_day(s,today),30)
+        self.assertEqual(sp.streak(s,date(2026,1,3)),0)
+        self.ui.switch("stats")
+        self.ui.key("LEFT",s)
+        self.assertEqual(self.ui.pos,1)
+        self.ui.key("0",s)
+        self.assertEqual(self.ui.pos,0)
+
+    def test_atlas_navigation_and_animation(self):
+        s=sp.initial()
+        self.ui.switch("atlas")
+        self.ui.key("LEFT",s)
+        self.assertEqual(self.ui.pos,len(sp.STAGES)-1)
+        self.ui.key("RIGHT",s)
+        self.assertEqual(self.ui.pos,0)
+        for i, (name,_,threshold) in enumerate(sp.STAGES):
+            self.assertEqual(sp.stage_for(threshold),i)
+            if threshold:
+                self.assertEqual(sp.stage_for(threshold-1),i-1)
+            self.ui.key(str(i+1),s)
+            self.assertEqual(self.ui.pos,i)
+            self.ui.draw(s,94,26,0,0)
+            frames=[self.ui.draw(s,94,26,0,t).rows for t in (3,4)]
+            self.assertNotEqual(*frames,msg=name)
+        self.assertEqual(s["sessions"],0)
+
+    def test_terminal_diff_and_focus_events(self):
+        keys=sp.Keyboard()
+        self.assertEqual(list(keys.feed(b"\x1b[O\x1b[I")),["FOCUS_OUT","FOCUS_IN"])
+        a,b=sp.Canvas(100,20),sp.Canvas(100,20)
+        a.text(48,2,"試")
+        b.text(49,2,"x")
+        self.assertEqual(sp.frame_diff(a.rows,b.rows,False),["\x1b[3;49H x"])
+        self.assertEqual(sp.frame_diff(a.rows,a.rows,True),[])
 
     def test_controls_and_task_goal(self):
         for k in ["a", *"Lab", "ENTER","t","+","e","2","ENTER","ENTER"]:
@@ -127,7 +233,7 @@ class StarPomoTest(unittest.TestCase):
         sp.add_task(s,"資料"*50)
         for screen in ["home","tasks","settings","stats","atlas","help","reset"]:
             self.ui.switch(screen)
-            for w,h in [(18,6),(32,14),(43,16),(72,19),(94,26),(130,38)]:
+            for w,h in [(18,6),(32,14),(43,16),(72,19),(94,26),(130,38),(188,50),(252,80)]:
                 canvas = self.ui.draw(s,w,h,0,3)
                 self.assertEqual(len(canvas.rows),h)
                 for row in canvas.rows:

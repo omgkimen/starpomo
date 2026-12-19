@@ -21,9 +21,19 @@ import tty
 import unicodedata
 import uuid
 
-VERSION = "1.0.0"
-STAGES = (("star", "First light", 0), ("planet", "Ringed planet", 1),
-          ("system", "Solar system", 4), ("galaxy", "Spiral galaxy", 12))
+VERSION = "1.1.0"
+TAGLINE = "A cool, short Pomodoro timer in your terminal."
+STAGES = (
+    ("star", "Lone star", 0),
+    ("planet", "Ringed planet", 1),
+    ("system", "Solar system", 4),
+    ("constellation", "Constellation", 6),
+    ("nebula", "Butterfly nebula", 9),
+    ("galaxy", "Spiral galaxy", 12),
+    ("blackhole", "Black hole", 24),
+    ("merger", "Galaxy merger", 40),
+    ("web", "Cosmic web", 64),
+)
 PHASE = {"focus": "Focus", "short": "Short break", "long": "Long break"}
 LIMITS = {"focus": 180, "short": 90, "long": 120, "every": 12, "daily": 40}
 LABELS = {"focus": "Focus length", "short": "Short break", "long": "Long break",
@@ -172,19 +182,38 @@ def toggle(s, now):
         s["last"] = ""
 
 
-def skip_break(s, now):
-    if s["clock"]["phase"] != "focus":
-        s["clock"] = idle("focus", s["settings"])
-        s["last"] = "Break skipped"
+def skip_phase(s, now):
+    # A skip never creates a completion record or advances the long-break cycle.
+    focus = s["clock"]["phase"] == "focus"
+    s["clock"] = idle("short" if focus else "focus", s["settings"])
+    s["last"] = "Focus skipped" if focus else "Break skipped"
 
 
-def configure(s, changes):
+class WouldFinish(ValueError):
+    """Shortening a live timer past its elapsed time requires an explicit choice."""
+
+
+def configure(s, changes, now=None, finish=False):
     for key, value in changes.items():
         if key not in LIMITS or not 1 <= value <= LIMITS[key]:
             raise ValueError("Choose a value from 1 to %d." % LIMITS.get(key, 1))
+    clock = s["clock"]
+    phase = clock["phase"]
+    if phase not in changes:
+        s["settings"].update(changes)
+        return
+    now = time.time() if now is None else now
+    duration = changes[phase] * 60
+    left = duration - (clock["duration"] - time_left(clock, now))
+    if left <= 0 and not finish:
+        raise WouldFinish("That would end the timer now. Use --finish to confirm.")
     s["settings"].update(changes)
-    if s["clock"]["status"] == "ready" and s["clock"]["phase"] in changes:
-        s["clock"] = idle(s["clock"]["phase"], s["settings"])
+    clock.update(duration=duration, left=max(0, left))
+    if left <= 0:
+        clock.update(status="running", due=now)
+        settle(s, now)
+    elif clock["status"] == "running":
+        clock["due"] = now + left
 
 
 def title_for(text):
@@ -245,12 +274,25 @@ class Store:
                 "Library/Application Support" if sys.platform == "darwin" else ".local/share")
             folder = base / "StarPomo"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(folder / "sky.sqlite3"), timeout=5, isolation_level=None)
+        self.path = folder / "sky.sqlite3"
+        self.db = sqlite3.connect(str(self.path), timeout=5, isolation_level=None)
         self.db.execute("CREATE TABLE IF NOT EXISTS observatory (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
         self.db.execute("INSERT OR IGNORE INTO observatory VALUES (1, ?)", (json.dumps(initial()),))
 
     def read(self):
         return upgrade(json.loads(self.db.execute("SELECT data FROM observatory WHERE id=1").fetchone()[0]))
+
+    def backup(self, destination=None):
+        if destination is None:
+            folder = self.path.parent / "backups"
+            folder.mkdir(mode=0o700, exist_ok=True)
+            destination = folder / time.strftime("starpomo-%Y%m%d-%H%M%S.sqlite3")
+        path = Path(destination).expanduser()
+        # Reserve a new private file. Never overwrite an existing backup or save.
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600))
+        with contextlib.closing(sqlite3.connect(str(path))) as dest:
+            self.db.backup(dest)
+        return path
 
     def change(self, action=None, now=None, expected=None):
         self.db.execute("BEGIN IMMEDIATE")
@@ -268,6 +310,9 @@ class Store:
         except BaseException:
             self.db.rollback()
             raise
+
+    def data_version(self):
+        return self.db.execute("PRAGMA data_version").fetchone()[0]
 
     def current(self):
         state = self.read()
@@ -315,18 +360,131 @@ def ellipse(radius, angle, flatten, tilt):
 
 
 def star_particle(index, seed, t):
+    # Fine loops of plasma rolling out of one star. No background stars here.
     u, v, k, a = seed
-    period = 3.2 + 4.8 * k
-    clock = t / period + u * 11
-    life = clock % 1
-    # Each new generation ignites somewhere else, then drifts and burns out.
-    cycle = int(clock)
-    x0 = ((u + cycle * .38197) % 1 - .5) * 2.05
-    y0 = ((v + cycle * .23607) % 1 - .5) * 1.32
-    x = x0 + (life - .5) * (.18 + .22 * a)
-    y = y0 - life * (.09 + .13 * v) + .036 * math.sin(6 * life + a * 8)
-    pulse = math.sin(math.pi * life) ** 1.6
-    return x, y, pulse * (.29 + .69 * a), (ICE, LILAC, MINT, PEARL)[index % 4]
+    life = (u + t * (.09 + .05 * k)) % 1
+    angle = math.tau*v + t*.12 + .23*math.sin(6*life + k)
+    pulse = math.sin(math.pi * life)
+    radius = .14 + (.09 + a**3 * .22) * pulse
+    return (radius*math.cos(angle), radius*math.sin(angle),
+            (.18 + .72*k)*pulse, (GOLD, PINK, PEARL)[index % 3])
+
+
+@functools.lru_cache(maxsize=3)
+def star_rays(scale):
+    # Precompute a diffraction pattern once per terminal size.
+    cells = []
+    for row in range(-int(scale*.37), int(scale*.37)+1):
+        for col in range(-int(scale*.94), int(scale*.94)+1):
+            x, y = abs(col/scale), abs(row/(scale*.49))
+            radius = math.hypot(x, y)
+            if radius > .92:
+                continue
+            light = max(1.25-2.85*radius, .93-1.03*radius-10*min(x,y),
+                        .72-1.65*radius-6*abs(x-y))
+            if light > .08:
+                cells.append((col, row, light, radius))
+    return cells
+
+
+def lone_star(field, t, opacity):
+    pulse = .5+.5*math.sin(t*1.85)
+    cx, cy = (field.w-1)//2, (field.h-1)//2
+    for dx, dy, power, radius in star_rays(field.scale):
+        glow = power * opacity * (.90+.16*pulse)
+        if radius < .145:
+            # A slow ripple across the photosphere.
+            glow *= 1+.12*math.sin(t*2.1+.73*dx+dy)*math.cos(dy*.45-t)
+            ink = WHITE if radius < .07 else PEARL
+            ch = "█" if glow > 1 else ("▓" if glow > .8 else "▒")
+        else:
+            ink = GOLD if radius < .27 else (PINK if radius < .46 else LILAC)
+            if not dx or not dy:
+                ch = "│" if not dx else "─"
+            else:
+                ch = "·" if glow < .38 else ("•" if glow < .60 else "░")
+        field.cell(cx+dx, cy+dy, glow, ink, ch)
+    field.cell(cx, cy, opacity*1.4, WHITE, "✦" if field.scale < 17 else "█")
+
+
+def constellation_particle(index, seed, t):
+    u, v, k, a = seed
+    life = (u+t*.12) % 1
+    return ((v-.5)*1.98+.04*math.sin(t+a), (k-.5)*1.25-.12*life,
+            (.14+.32*a)*math.sin(math.pi*life), DUST)
+
+
+def nebula_particle(index, seed, t):
+    # Two expanding lobes of gas coming from the same central star.
+    u, v, k, a = seed
+    phase = (u+t*.062) % 1
+    angle = math.tau*v+t*.19
+    side = 1 if index%2 else -1
+    envelope = math.sin(math.pi*phase)
+    radius = .43*math.sin(phase*2.38)**1.5*(.72+.28*k)
+    x = side*(.91*phase + .08*math.cos(angle)*envelope)
+    y = radius*math.sin(angle)
+    power = (.32+.76*a)*min(1, envelope*4)
+    ink = (PEARL if k>.65 else GOLD) if phase < .28 else (
+        (PINK if k>.3 else LILAC) if phase < .67 else (ICE if k>.4 else MINT))
+    return .96*x+.28*y, -.28*x+.96*y, power, ink
+
+
+def hole_particle(index, seed, t):
+    # An edge-on disk, with the far side bending around the shadow.
+    u, v, k, a = seed
+    if index % 3:
+        r = .30 + .68*u
+        angle = math.tau*v+t*.44/(r**1.5)
+        x = r*math.cos(angle)
+        y = .16*r*math.sin(angle)+.04*(k-.5)
+        if x*x+y*y < .27**2 and math.sin(angle)<0:
+            return x, y, 0., GOLD
+        light = .28+.55*(1-u)+.21*a-.18*x
+        ink = PEARL if u < .16 else (GOLD if u < .60 else PINK)
+    else:
+        angle = math.tau*v+t*.45
+        upper = math.sin(angle) < 0
+        r = .27+u**2*(.18 if upper else .054)
+        x, y = r*math.cos(angle), r*math.sin(angle)
+        light = (.52+.56*k)*(1-.54*u)
+        ink = PEARL if u < .24 else (GOLD if upper else LILAC)
+    return .986*x+.165*y, -.165*x+.986*y, light, ink
+
+
+def merger_particle(index, seed, t):
+    u, v, k, a = seed
+    side = 1 if index%2 else -1
+    radius = .54*math.sqrt(u)
+    angle = (index//2 % 2)*math.pi + 8*radius + t*.29 + (v-.5)*.7
+    x, y = ellipse(radius, angle, .61, .56)
+    x += .38 + .03*math.sin(t*.37)
+    y -= .17
+    if index % 7 == 0:
+        x = .76*(u-.5)
+        y = .16*math.sin(5*x+t*.3) - .22*x + .10*(k-.5)
+    ink = PEARL if radius < .14 else ((MINT, ICE) if side>0 else (PINK,LILAC))[int(k>.6)]
+    return side*x, side*y, .31+.65*a, ink
+
+
+NODES = ((-.94,-.12),(-.69,.43),(-.52,-.46),(-.33,.04),(-.15,.62),
+         (.02,-.28),(.21,.23),(.44,-.57),(.56,-.01),(.72,.46),(.96,-.22))
+LINKS = ((0,1),(0,2),(0,3),(1,3),(1,4),(2,3),(2,5),(3,4),(3,5),(3,6),
+         (4,6),(5,6),(5,7),(5,8),(6,8),(6,9),(7,8),(7,10),(8,9),(8,10),(9,10))
+
+
+def web_particle(index, seed, t):
+    u, v, k, a = seed
+    left, right = LINKS[index % len(LINKS)]
+    x0, y0 = NODES[left]
+    x1, y1 = NODES[right]
+    phase = (t*.11 + u) % 1
+    f = .5-.5*math.cos(phase*math.pi)
+    spread = .14-.095*math.sin(math.pi*f)
+    x = x0+(x1-x0)*f+(v-.5)*spread
+    y = y0+(y1-y0)*f+(k-.5)*spread+.066*math.sin(math.pi*f+left)*math.sin(math.pi*f)
+    light = .23+.51*a+.18*math.sin(t*1.6+index)
+    return x, y, light, SKY_COLORS[(left if f<.5 else right)%6]
 
 
 def planet_particle(index, seed, t):
@@ -377,12 +535,19 @@ def galaxy_particle(index, seed, t):
     return x, y, intensity, color
 
 
-FORMATIONS = (star_particle, planet_particle, system_particle, galaxy_particle)
+FORMATIONS = {
+    "star": (star_particle, .24), "planet": (planet_particle, 1.),
+    "system": (system_particle, .67), "constellation": (constellation_particle, .17),
+    "nebula": (nebula_particle, 1.), "galaxy": (galaxy_particle, 1.),
+    "blackhole": (hole_particle, .90), "merger": (merger_particle, 1.),
+    "web": (web_particle, 1.),
+}
 
 
 class SkyMotion:
     """Keep the source and age of a formation independent of timer deadlines."""
-    def __init__(self):
+    def __init__(self, duration=FORMATION_SECONDS):
+        self.duration = duration
         self.stage = None
         self.source = None
         self.since = 0.
@@ -398,7 +563,7 @@ class SkyMotion:
         age = max(0., t - self.since)
         if self.source is None:
             return None, 1., age
-        blend = min(1., age / FORMATION_SECONDS)
+        blend = min(1., age / self.duration)
         return self.source if blend < 1 else None, blend, age
 
 
@@ -406,12 +571,15 @@ class Starfield:
     def __init__(self, canvas, x, y, w, h):
         self.canvas, self.x, self.y = canvas, x, y
         self.w, self.h = w, h
-        self.scale = min(w * .45, h * 1.22)
+        self.scale = min(w * .45, h * 1.22, 135.)
         self.levels = [[-1.] * w for _ in range(h)]
 
     def light(self, x, y, strength, color, glyph=None):
         col = round((self.w - 1) * .5 + x * self.scale)
         row = round((self.h - 1) * .5 + y * self.scale * .49)
+        self.cell(col, row, strength, color, glyph)
+
+    def cell(self, col, row, strength, color, glyph=None):
         if strength < .085 or not (0 <= col < self.w and 0 <= row < self.h):
             return
         if strength < self.levels[row][col]:
@@ -419,7 +587,7 @@ class Starfield:
         self.levels[row][col] = strength
         if glyph is None:
             palette = ("·", "░", "▒", "▓", "█") if self.canvas.blocks else ("·", ".", "•", "+", "✦")
-            glyph = palette[sum(strength >= cut for cut in (.33, .54, .76, .94))]
+            glyph = palette[(strength >= .33) + (strength >= .54) + (strength >= .76) + (strength >= .94)]
         ink = tint(color, min(12, int(strength * 12)))
         self.canvas.rows[self.y + row][self.x + col] = (glyph, ink, BG)
 
@@ -439,7 +607,7 @@ def constellation(field, t, opacity):
               for i, (x, y) in enumerate(nodes)]
     cursor = (t * .79) % (len(points)+2)
     for i, (x, y) in enumerate(points):
-        pulse = .70 + .29*math.cos(t*1.6 + i*2.5)
+        pulse = .93 + .15*math.cos(t*1.6 + i*2.5)
         field.flare(x, y, opacity * pulse, (ICE, LILAC, MINT, GOLD)[i % 4])
         if i == 0:
             continue
@@ -448,6 +616,7 @@ def constellation(field, t, opacity):
         for j in range(1, steps):
             u = j / steps
             delay = cursor - (i-1+u)
+            field.light(start_x+(x-start_x)*u, start_y+(y-start_y)*u, .42*opacity, ICE, "·")
             if 0 <= delay <= 2.35:
                 strength = .20 + .63 * math.exp(-delay*3) - delay*.05
                 field.light(start_x+(x-start_x)*u, start_y+(y-start_y)*u,
@@ -466,70 +635,74 @@ def celebrate(field, t):
 
 
 def landmarks(field, stage, t, opacity):
-    if opacity < .1:
+    if opacity < .08:
         return
-    if stage == 0:
+    name = STAGES[stage][0]
+    if name == "star":
+        lone_star(field, t, opacity)
+    elif name == "constellation":
         constellation(field, t, opacity)
-        # These larger stars bloom on alternate beats. Nearby sparks share their drift.
-        for i in range(5):
-            period = 3.7 + i * .31
-            life = (t / period + i * .219) % 1
-            generation = int(t / period + i * .219)
-            x = ((i * .618 + generation * .38 + .32) % 1 - .5) * 1.84 + life * .11
-            y = ((i * .414 + generation * .24 + .67) % 1 - .5) * 1.20 - life * .13
-            field.flare(x, y, opacity * math.sin(life * math.pi)**1.3, SKY_COLORS[i])
-    elif stage == 1:
+    elif name == "planet":
         x, y = ellipse(.92, t * .49 + 1.1, .57, -.32)
         field.flare(x, y, opacity, PEARL)
-    elif stage == 2:
+    elif name == "system":
         field.flare(0, 0, opacity * (1. + .12 * math.sin(t * 2)), GOLD)
         for i, (radius, speed, start) in enumerate(zip((.27,.49,.73,.98),(.67,.45,.30,.20),(1.1,3.2,5.2,2.4))):
             x, y = ellipse(radius, start + speed * t, .48, -.24)
             field.light(x, y, opacity * 1.1, (MINT,GOLD,ICE,LILAC)[i], "●")
-    else:
+    elif name == "merger":
+        for side in (-1,1):
+            field.flare(side*(.38+.03*math.sin(t*.37)), -.17*side, opacity*1.1, PEARL)
+    elif name == "web":
+        for i, (x,y) in enumerate(NODES):
+            field.flare(x, y, opacity*(.93+.19*math.sin(t+i)), SKY_COLORS[i%6])
+    elif name != "blackhole":
         field.flare(0, 0, opacity * 1.12, PEARL)
 
 
 def paint_sky(canvas, x, y, w, h, stage, t, count):
     field = Starfield(canvas, x, y, w, h)
     old, blending, age = canvas.motion.sample(stage, t, canvas.still)
-    # A sparse, slowly twinkling layer gives fast particles a fixed point of reference.
-    seeds = dust_seeds(max(32, min(2600, int(w * h * .87))))
-    for u, v, k, a in seeds[:max(6, len(seeds)//12)]:
-        field.light((2*u-1)*w/(2*field.scale), (2*v-1)*h/(.98*field.scale),
-                    .12 + .16*(.5+.5*math.sin(t + k*8)), DUST, "·")
-    target = FORMATIONS[stage]
-    source = FORMATIONS[old] if old is not None else None
-    for index, seed in enumerate(seeds):
-        if stage == 0 and old is None and index % 5:
-            continue
-        # The same particle ID travels between its old and new positions.
+    name = STAGES[stage][0]
+    # Keep rendering cost bounded independently of a fullscreen terminal's area.
+    size = max(32, min(1620, int(field.scale**2*1.18), int(w*h*.94)))
+    seeds = dust_seeds(size)
+    present = smooth(blending)
+    dust = (present if stage else 0.) + (1-present if old else 0.)
+    if dust:
+        for u, v, k, a in seeds[:max(6, len(seeds)//13)]:
+            xx, yy = (u-.5)*w/field.scale, (v-.5)*h/(.49*field.scale)
+            if name == "blackhole" and xx*xx+yy*yy < .27**2:
+                continue
+            field.light(xx, yy, dust*(.21+.085*math.sin(t + k*8)), DUST, "·")
+    target, density = FORMATIONS[name]
+    source, previous_density = FORMATIONS[STAGES[old][0]] if old is not None else (None, 0)
+    limit, previous = int(size*density), int(size*previous_density)
+    for index in range(max(limit,previous)):
+        seed = seeds[index]
         px, py, power, color = target(index, seed, t)
         if source:
             ox, oy, old_power, old_color = source(index, seed, t)
             mix = smooth((blending - seed[1] * .20) / .80)
             arc = math.sin(mix * math.pi) * (seed[2] - .5) * .53
             px, py = ox+(px-ox)*mix+arc, oy+(py-oy)*mix-arc*.65
-            power = old_power + (power-old_power)*mix
+            power = (old_power if index<previous else 0.)*(1-mix) + (power if index<limit else 0.)*mix
             color = old_color if mix < .5 else color
-        elif age < 2.7:
-            power *= smooth((age - seed[1]*2.1 + .15)/.62)
-        if old == 0 and index % 5:
-            power *= smooth(blending)
-        if stage == 0 and source and index % 5:
-            power *= 1 - smooth(blending)
+        elif age < 1.1:
+            power *= .45+.55*smooth((age - seed[1]*.6)/.5)
         field.light(px, py, power, color)
     if source:
-        landmarks(field, old, t, 1-smooth(blending))
-    landmarks(field, stage, t, smooth(blending) * smooth((age+.1)/.8))
-    if stage == 3:
-        for i in range(min(count, 72)):
-            r = .30 + (i * .618 % 1) * .65
-            angle = i % 3 * math.tau / 3 + 4.7*r + t*(.14+.075/(.3+r))
-            xx, yy = ellipse(r, angle, .54, -.40)
-            field.light(xx, yy, (.68+.25*math.sin(t*1.4+i))*smooth(blending), PEARL)
+        landmarks(field, old, t, 1-present)
+    landmarks(field, stage, t, present)
+    if name == "web":
+        # Each additional round lights a pulse along a filament.
+        for i in range(min(80, max(0, count-STAGES[stage][2]))):
+            xx, yy, _, _ = web_particle(i, seeds[i % len(seeds)], t*1.7)
+            field.light(xx, yy, .99*present, WHITE, "+")
     if 0 <= canvas.burst < 2:
         celebrate(field, canvas.burst)
+    if name in ("star","blackhole"):
+        return
     # A comet crosses diagonally every few seconds, with a finite, fading tail.
     cycle = int((t + 1.1) / 6.5)
     flight = ((t + 1.1) % 6.5) / 2.35
@@ -539,7 +712,7 @@ def paint_sky(canvas, x, y, w, h, stage, t, count):
             d = flight - n*.022
             xx = side * (d*2.65-1.33)
             yy = (cycle*.47 % .55) - .60 + d*.83
-            strength = (1-n/8)**1.45 * smooth(d*10) * smooth((1.18-d)*8)
+            strength = present * (1-n/8)**1.45 * smooth(d*10) * smooth((1.18-d)*8)
             field.light(xx, yy, strength, ICE, "✧" if n == 0 else "·")
 
 
@@ -588,24 +761,58 @@ class Canvas:
         paint_sky(self, x, y, w, h, stage, t, count)
 
 
+@functools.lru_cache(maxsize=1024)
+def ink_code(fg):
+    return "\033[38;2;%d;%d;%dm" % fg
+
+
 def ansi_row(row,color):
     if not color:
         return "".join(c for c,_,_ in row)
-    pieces, fg, bg = [],None,None
+    pieces,fg,bg = [],None,None
     for char,f,b in row:
         if not char:
             continue
-        if b != bg or (char != " " and f != fg):
-            codes=[]
-            if b != bg:
-                codes.append("48;2;%d;%d;%d" % b)
-                bg=b
-            if char != " " and f != fg:
-                codes.append("38;2;%d;%d;%d" % f)
-                fg=f
-            pieces.append("\033["+";".join(codes)+"m")
+        if b != bg:
+            pieces.append("\033[48;2;%d;%d;%dm" % b)
+            bg=b
+        if char != " " and f != fg:
+            pieces.append(ink_code(f))
+            fg=f
         pieces.append(char)
     return "".join(pieces)+RESET
+
+
+def frame_diff(previous, rows, color):
+    """Repaint changed spans only. Never enter halfway through a wide glyph."""
+    lines = []
+    for y, row in enumerate(rows):
+        start,end = 0,len(row)
+        if previous:
+            old = previous[y]
+            if old == row:
+                continue
+            while old[start] == row[start]:
+                start += 1
+            while end > start and old[end-1] == row[end-1]:
+                end -= 1
+            while start and (not row[start][0] or not old[start][0]):
+                start -= 1
+            while end < len(row) and (not row[end][0] or not old[end][0]):
+                end += 1
+        lines.append("\033[%d;%dH" % (y+1,start+1)+ansi_row(row[start:end],color))
+    return lines
+
+
+def viewport():
+    # Query the actual output device again after a resize, even with stale COLUMNS.
+    try:
+        cols, rows = os.get_terminal_size(sys.stdout.fileno())
+    except (OSError,ValueError):
+        cols, rows = shutil.get_terminal_size((80,24))
+    if cols*rows > 1000000:  # Ignore pathological PTY sizes.
+        return 80,24
+    return max(1,cols),max(1,rows)
 
 
 def big_time(c,x,y,value,color,bg):
@@ -660,10 +867,10 @@ def next_stage_info(s):
     count = s["sessions"]
     current = stage_for(count)
     if current == len(STAGES)-1:
-        return "Galaxy   ·   %d sessions" % count, 1.
+        return "All skies unlocked   ·   " + sessions(count), 1.
     name, goal = STAGES[current+1][1:]
     start = STAGES[current][2]
-    return "Next   %s    %d/%d" % (name, count, goal), (count-start)/(goal-start)
+    return "Next   %s   ·   %s left" % (name, sessions(goal-count)), (count-start)/(goal-start)
 
 
 def day_summary(s, day):
@@ -693,73 +900,92 @@ def dashboard(c, s, now, frame, note):
     clock = s["clock"]
     phase, status = clock["phase"], clock["status"]
     accent = GOLD if phase != "focus" else MINT
-    action = {"ready": "Start", "running": "Pause", "paused": "Resume"}[status]
+    action = {"ready":"Start", "running":"Pause", "paused":"Resume"}[status]
     stage = stage_for(s["sessions"])
     left = clock_text(remaining(clock, now))
-    rounds, target, minutes = day_summary(s, date.fromtimestamp(now))
+    today = date.fromtimestamp(now)
+    rounds, target, minutes = day_summary(s, today)
     task = focus_task(s)
     message = note or s["last"]
-    if phase != "focus" and not note:
-        message = (s["last"] + "   ·   " if s["last"] else "") + "n  Skip break"
-    c.text(2, 0, "✦  S T A R P O M O", LILAC)
-    badge = "STILL" if c.still else "LIVE"
-    if w >= 62:
-        total = s["seconds"] // 60
-        badge = "%d h %02d min focused    %s" % (total//60, total%60, badge)
-        if h < 22:
-            badge = "Today  %d/%d   ·   %d min    %s" % (rounds, target, minutes, "STILL" if c.still else "LIVE")
-    c.text(w-len(badge)-2, 0, badge, MUTED)
-    c.hline(0, 1, w)
+    c.text(2,0,"StarPomo",WHITE)
+    badge = "Paused sky" if c.still else ""
+    if w>=48:
+        total = focus_time(s["seconds"]//60)
+        badge = total + " focused" + ("    ·    "+badge if badge else "")
+    c.text(w-len(badge)-2,0,badge,MUTED)
+    c.hline(0,1,w)
+    level = "%02d / %02d" % (stage+1,len(STAGES))
     if w >= 72 and h >= 19:
-        side = min(43, max(30, w//3+2))
+        side = min(50, max(30, w//3+2))
         split = w-side-1
         c.fill(split+1, 2, side, h-4, PANEL)
         for y in range(2, h-2):
             c.text(split, y, "│", RULE)
-        c.text(2, 3, STAGES[stage][1], WHITE)
-        c.text(split-8, 3, "%02d / 04"%(stage+1), MUTED)
-        c.art(1, 4, split-2, h-10, stage, frame, s["sessions"])
+        margin = max(2,min(6,split//22))
+        c.text(margin, 3, STAGES[stage][1], WHITE)
+        c.text(split-margin-len(level),3,level,MUTED)
+        c.art(1,4,split-2,h-10,stage,frame,s["sessions"])
         label, fraction = next_stage_info(s)
-        c.text(2, h-6, clip(label, split-4), LILAC)
-        bar(c, 2, h-5, split-4, fraction, LILAC)
+        size = split-2*margin
+        c.text(margin,h-6,clip(label,size),LILAC)
+        bar(c,margin,h-5,size,fraction,LILAC)
         hint = "a  Add a task" if not task else "x  Mark task done"
         if task and task["done"]:
-            hint = "✓ Done  ·  t  Choose next task"
+            hint = "Done   ·   t  Choose next task"
         if phase != "focus":
-            hint = "n  Skip break"
+            hint = "Space  Take a break"
         if active_focus(s) and clock["task"] != s["selected"] and s["selected"]:
-            hint = "Next  " + get_task(s, s["selected"])["title"]
-        if message and len(message) > split-4 and phase != "focus" and not note:
-            message = "Focus complete  ·  n  Skip break"
-        c.text(2, h-3, clip(message or hint, split-4), GOLD if message else MUTED)
-        px, pw = split+3, side-4
-        c.text(px, 3, PHASE[phase].upper(), accent, PANEL)
-        c.text(w-2-len(status), 3, status.upper(), MUTED, PANEL)
-        big_time(c, px+(pw-(4*len(left)-3))//2, 5, left, WHITE, PANEL)
-        timer_bar(c, px, 11, pw, clock, now, frame, accent, PANEL)
-        c.text(px, 13, "UP NEXT" if phase != "focus" else "CURRENT TASK", MUTED, PANEL)
-        c.text(px, 14, clip(task_caption(s), pw), WHITE, PANEL)
+            hint = "Next  " + get_task(s,s["selected"])["title"]
+        c.text(margin,h-3,clip(message or hint,size),GOLD if message else MUTED)
+        # Space out the sidebar on tall screens, leaving the sky as the centrepiece.
+        pad = max(2,side//10)
+        px, pw = split+1+pad, side-2*pad
+        gap = min(4,max(0,(h-29)//5))
+        top = 3+max(0,(h-29-4*gap)//2)
+        def line(y, label, ink=WHITE, right="", right_ink=MUTED):
+            c.text(px,y,clip(label,pw-len(right)),ink,PANEL)
+            if right:
+                c.text(px+pw-len(right),y,right,right_ink,PANEL)
+        line(top,PHASE[phase],accent,status.capitalize())
+        big_time(c,px+(pw-(4*len(left)-3))//2,top+2,left,WHITE,PANEL)
+        timer_bar(c,px,top+8,pw,clock,now,frame,accent,PANEL)
+        row = top+10+gap
+        line(row,"Up next" if phase!="focus" else "Current task",MUTED)
+        line(row+1,task_caption(s))
         if task:
-            meter(c, px, 15, pw, task["sessions"], task["goal"], LILAC)
+            meter(c,px,row+2,pw,task["sessions"],task["goal"],LILAC)
         else:
-            c.text(px, 15, "a  Add a task", LILAC, PANEL)
-        if h >= 22:
-            c.text(px, 17, "TODAY", MUTED, PANEL)
-            c.text(px+pw-len(str(minutes))-4, 17, "%d min" % minutes, WHITE, PANEL)
-            meter(c, px, 18, pw, rounds, target, MINT)
-        if h >= 25:
-            until = max(1, s["settings"]["every"] - s["cycle"])
-            c.text(px, 20, "NEXT LONG BREAK", MUTED, PANEL)
-            c.text(px, 21, "In %d session%s" % (until, "" if until == 1 else "s"), WHITE, PANEL)
-        if h >= 29:
-            upcoming = get_task(s, s["selected"])
-            if upcoming is None or upcoming == task:
-                upcoming = next((t for t in s["tasks"] if t != task and not t["done"]), None)
-            c.text(px, 24, "IN QUEUE", MUTED, PANEL)
-            c.text(px, 25, clip(upcoming["title"] if upcoming else "a  Add a task", pw), LILAC, PANEL)
+            line(row+2,"a  Add a task",LILAC)
+        row += 4+gap
+        if row+1<h-2:
+            line(row,"Today",MUTED,focus_time(minutes),WHITE)
+            meter(c,px,row+1,pw,rounds,target,MINT)
+            if row+2<h-2:
+                line(row+2,daily_note(s,today),MUTED)
+        else:
+            badge = "Today   %d/%d    %s" % (rounds,target,focus_time(minutes))
+            c.fill(15,0,w-15,1,BG)
+            c.text(w-2-len(badge),0,badge,MUTED)
+        row += 4+gap
+        if row+1<h-2:
+            until = max(1,s["settings"]["every"]-s["cycle"])
+            line(row,"Long break",MUTED)
+            line(row+1,"In "+sessions(until))
+        row += 3+gap
+        if row+1<h-2:
+            upcoming = get_task(s,s["selected"])
+            if upcoming is None or upcoming==task:
+                upcoming = next((t for t in s["tasks"] if t!=task and not t["done"]),None)
+            if upcoming:
+                line(row,"In queue",MUTED)
+                line(row+1,upcoming["title"],LILAC)
+            else:
+                line(row,"This week",MUTED)
+                run = streak(s,today)
+                line(row+1,"%d day streak"%run if run else "s  View history",LILAC)
     else:
         c.text(2, 2, STAGES[stage][1], LILAC)
-        c.text(w-6, 2, "%d/4" % (stage+1), MUTED)
+        c.text(w-2-len(level), 2, level, MUTED)
         height = max(1,h-13)
         c.art(1, 3, w-2, height, stage, frame, s["sessions"])
         y = height+3
@@ -774,6 +1000,8 @@ def dashboard(c, s, now, frame, note):
         c.text(2, y+5, "Today", MUTED)
         meter(c, 9, y+5, w-11, rounds, target, MINT, BG)
         compact = "n  Skip break" if phase != "focus" and not note else message
+        if not compact and stage < len(STAGES)-1:
+            compact = "Next sky in "+sessions(STAGES[stage+1][2]-s["sessions"])
         c.text(2, y+6, clip(compact or next_stage_info(s)[0], w-4), GOLD if message else MUTED)
     c.hline(0, h-2, w)
     keys = [("Space",action), ("t","Tasks"), ("?","Help"), ("q","Quit")]
@@ -785,33 +1013,156 @@ def dashboard(c, s, now, frame, note):
         keys.insert(4, ("g","Sky"))
     if w >= 82:
         keys.insert(5, ("m","Motion"))
+    if w >= 78:
+        keys.insert(1, ("n","Skip"))
     if w < 44:
-        keys = [("Space",action), ("t","Tasks"), ("?","Help")]
+        keys = [("Space",action), ("t","Tasks"), ("?","Help")] if w>=36 else [
+            ("Space",action),("n","Skip"),("?","Help")]
     keyline(c,h-1,keys)
 
 
-def stats_panel(c, s, today):
-    w = c.w
-    rounds, goal, minutes = day_summary(s, today)
-    c.text(2, 3, "Focus history", WHITE)
-    if w >= 58:
-        c.text(w-28, 3, ("%d min today" % minutes).rjust(26), MINT)
-    days = [today-timedelta(days=i) for i in range(6, -1, -1)]
-    peak = max([goal] + [day_record(s, dt)["rounds"] for dt in days])
-    for i, dt in enumerate(days):
-        n = day_record(s,dt)["rounds"]
-        y = 4+i
-        color = MINT if dt == today else LILAC
-        c.text(2, y, "Today" if dt==today else dt.strftime("%a"), color)
-        width = w-17
-        bar(c, 9, y, width, n/peak, color)
-        c.text(w-7, y, str(n).rjust(4), color)
-    if c.h >= 16:
-        c.text(2,12,clip("Today   %d/%d sessions  ·  %d min" % (rounds, goal, minutes), w-4), MINT)
-    if c.h >= 18:
-        c.text(2,14,clip("All time   %d sessions  ·  %d min" % (s["sessions"],s["seconds"]//60),w-4), WHITE)
-    if c.h >= 21:
-        c.text(2,16,"Daily history starts with this version.",MUTED,limit=w-4)
+def sessions(n):
+    return "%d session%s" % (n, "" if n == 1 else "s")
+
+
+def focus_time(minutes):
+    if minutes < 60:
+        return "%d min" % minutes
+    return ("%dh %02dm" % divmod(minutes,60)) if minutes%60 else "%dh" % (minutes//60)
+
+
+def compare_day(s, day):
+    """Don't invent a comparison for dates before the first available record."""
+    previous = day - timedelta(days=1)
+    if not s["days"] or previous.isoformat() < min(s["days"]):
+        return None
+    return (day_record(s, day)["seconds"] - day_record(s, previous)["seconds"])//60
+
+
+def streak(s, today):
+    # Today's streak stays alive until midnight, even before the first round.
+    day = today if day_record(s,today)["rounds"] else today-timedelta(days=1)
+    length = 0
+    while day_record(s,day)["rounds"]:
+        length += 1
+        day -= timedelta(days=1)
+    return length
+
+
+def daily_note(s, today):
+    diff = compare_day(s,today)
+    done, goal, _ = day_summary(s,today)
+    if diff is None:
+        return "Daily goal reached" if done>=goal else sessions(goal-done)+" to goal"
+    if not done:
+        return "Yesterday   " + focus_time(-diff)
+    if diff == 0:
+        return "Matched yesterday"
+    return "%+d min vs yesterday" % diff
+
+
+def atlas_panel(c, s, stage, frame, preview, tour):
+    w, h = c.w, c.h
+    _, title, threshold = STAGES[stage]
+    current = stage_for(s["sessions"])
+    color = LILAC if preview or stage > current else MINT
+    if preview:
+        info = "Starting sky" if not threshold else "After " + sessions(threshold)
+    elif stage == current:
+        info = "Your sky"
+        if stage+1 < len(STAGES):
+            _, next_name, goal = STAGES[stage+1]
+            info = ("Next   " + next_name + " in " if w>=48 else "Next in ") + sessions(goal-s["sessions"])
+    elif stage < current:
+        info = "Unlocked"
+    else:
+        info = sessions(threshold-s["sessions"])+" to unlock"
+    if w<65:
+        title = "%02d   %s" % (stage+1,title)
+    y = h-6 if h>=20 else h-5
+    c.art(0,2,w,y-2,stage,frame,max(s["sessions"],threshold))
+    c.text((w-len(title))//2,y,title,WHITE)
+    info = clip(info,w-2)
+    c.text((w-len(info))//2,y+1,info,color)
+    if h >= 20:
+        step = max(3,min(10,(w-6)//(len(STAGES)-1)))
+        start = (w-1-step*(len(STAGES)-1))//2
+        for i in range(len(STAGES)):
+            x = start+i*step
+            if i:
+                c.text(x-step+1,h-3,"─"*(step-1), RULE)
+            unlocked = not preview and i<=current
+            c.text(x,h-3, "◆" if i==stage else ("●" if unlocked else "○"),
+                   WHITE if i==stage else (MINT if unlocked else MUTED))
+    if w>=65:
+        c.text(2,3,"Tour" if tour else ("Preview" if preview else "Sky atlas"),MUTED)
+        number = "%02d / %02d"%(stage+1,len(STAGES))
+        c.text(w-2-len(number),3,number,MUTED)
+
+
+def stats_panel(c, s, today, offset=0):
+    # Show completed time on one common scale, even with mixed session lengths.
+    days = [today-timedelta(days=i) for i in range(6,-1,-1)]
+    day = days[6-offset]
+    records = [day_record(s,d) for d in days]
+    peak = max(60,max(r["seconds"] for r in records))
+    weekly = sum(r["seconds"] for r in records)//60
+    w,h = c.w,c.h
+    width = min(w-4,84)
+    x = (w-width)//2
+    right = x+width
+    roomy = width>=52
+    stride = 2 if h>=30 else 1
+    top = max(2, (h-(7*stride+11))//2)
+    title = "Focus history" if roomy else "7 days"
+    c.text(x,top,title,WHITE)
+    total = ("7 days   " if roomy else "") + focus_time(weekly)
+    c.text(right-len(total),top,total,MINT)
+    y0 = top+(3 if h>=21 else 1)
+    if h>=21:
+        c.text(x,y0-1,"Day",MUTED)
+        c.text(right-19 if roomy else right-12,y0-1,
+               "Sessions      Focus" if roomy else "   #   Focus",MUTED)
+    for i, (dt, record) in enumerate(zip(days,records)):
+        y = y0+i*stride
+        selected = day == dt
+        shade = PANEL if selected else BG
+        color = MINT if selected else (ICE if dt==today else MUTED)
+        label = "Today" if dt==today else dt.strftime("%a %d %b" if roomy else "%a")
+        if selected:
+            c.fill(x-1,y,width+2,1,shade)
+            c.text(x,y,"›",MINT,shade)
+        c.text(x+2,y,label,color,shade)
+        start = x+(13 if roomy else 8)
+        end = right-(19 if roomy else 12)
+        bar(c,start,y,end-start,record["seconds"]/peak,MINT if selected else LILAC,shade)
+        count = str(record["rounds"])
+        tm = focus_time(record["seconds"]//60)
+        c.text(right-(11 if roomy else 8)-len(count),y,count,color,shade)
+        c.text(right-len(tm),y,tm,color,shade)
+    y = y0+6*stride+(2 if h>=17 else 1)
+    diff = compare_day(s,day)
+    vs = "yesterday" if day==today else (day-timedelta(days=1)).strftime("%a")
+    if diff is None:
+        line = "No earlier day recorded"
+    elif diff == 0:
+        line = "Same time as " + vs
+    else:
+        line = "%+d min vs %s" % (diff,vs)
+    if roomy:
+        line = ("Today" if day==today else day.strftime("%a %d %b")) + "    " + line
+    c.text(x, y,clip(line,width),MINT)
+    if y+2<h-2:
+        run = streak(s,today)
+        summary = ("%d day streak" % run) if run else "One session starts a streak"
+        c.text(x,y+2,summary,WHITE)
+        if roomy:
+            active = sum(bool(r["rounds"]) for r in records)
+            extra = "%d of 7 days active"%active
+            c.text(right-len(extra),y+2,extra,MUTED)
+    if y+4<h-2:
+        all_time = "All time   %s   ·   %s" % (sessions(s["sessions"]),focus_time(s["seconds"]//60))
+        c.text(x,y+4,clip(all_time,width),MUTED)
 
 
 class UI:
@@ -819,7 +1170,7 @@ class UI:
         self.store = store
         self.force_still = still
         self.motion = SkyMotion()
-        self.atlas_motion = SkyMotion()
+        self.atlas_motion = SkyMotion(1.12)
         self.preview = self.tour = False
         self.screen = "home"
         self.pos = 0
@@ -829,7 +1180,7 @@ class UI:
         self.expires = 0.
         self.celebration = None
         self.previous_sessions = None
-        self.confirm_clock = None
+        self.confirm_clock = self.pending_setting = None
         self.edit_id = None
 
     def switch(self, name, pos=0):
@@ -859,67 +1210,75 @@ class UI:
                 c.burst = frame-self.celebration
             dashboard(c, s, now, frame, self.note)
             return c
-        c.text(2, 0, "✦  S T A R P O M O", LILAC)
-        if not self.preview and w >= 55:
-            c.text(23,0,PHASE[s["clock"]["phase"]] + "  " + clock_text(remaining(s["clock"],now)), MINT)
+        c.text(2,0,"StarPomo",WHITE)
+        if not self.preview and w >= 45:
+            c.text(14,0,PHASE[s["clock"]["phase"]] + "  " + clock_text(remaining(s["clock"],now)), MINT)
         c.text(w-11, 0, "q   Close" if self.preview else "Esc  Back", MUTED)
         c.hline(0, 1, w)
+        outer = c
+        if self.screen not in ("atlas","stats"):
+            max_height = {"tasks":max(19,len(s["tasks"])+11),"settings":19,"help":19}.get(self.screen,11)
+            w,h = min(w,84),min(h,max_height)
+            c = Canvas(w,h,still=True)
         hint = [("Esc","Back")]
         if self.screen == "atlas":
-            stage = self.pos
-            title = STAGES[stage][1]
-            threshold = STAGES[stage][2]
-            c.text(2,3,"Sky atlas",WHITE)
-            c.text(2,5,"%02d / 04   %s" % (stage+1,title),LILAC)
-            detail = "Unlocks at %d focus session%s" % (threshold, "" if threshold == 1 else "s")
-            if self.preview and stage == 0:
-                detail = "Starting sky"
-            elif not self.preview and s["sessions"] >= threshold:
-                detail = "Discovered"
-            c.text(2,6,detail,MUTED)
-            c.art(1,7,w-2,h-10,stage,frame,max(s["sessions"],threshold))
-            hint = [("← →","Browse"), ("1–4","Jump"), ("m","Motion"), ("q","Close")]
-            if self.tour and w > 60:
-                c.text(w-19,3,"Evolution tour",MINT)
+            atlas_panel(c,s,self.pos,frame,self.preview,self.tour)
+            hint = [("← →","Browse"), ("1–%d"%len(STAGES),"Jump"), ("m","Motion"), ("q","Close")]
         elif self.screen == "tasks":
             self.task_panel(c, s)
             hint = [("a","Add"), ("x","Done"), ("+/-","Goal"), ("e","Rename"), ("Enter","Select"), ("↑ ↓","Move")]
         elif self.screen == "stats":
-            stats_panel(c, s, date.fromtimestamp(now))
+            stats_panel(c,s,date.fromtimestamp(now),self.pos)
+            hint = [("← →","Compare"), ("0","Today"), ("Esc","Back")]
         elif self.screen == "settings":
             c.text(2,3,"Timer settings",WHITE)
             for i, key in enumerate(LIMITS):
                 y = 5+i
                 bg = SELECT if i==self.pos else BG
                 c.fill(1,y,w-2,1,bg)
-                c.text(2,y,("› " if i==self.pos else "  ")+LABELS[key],WHITE,bg)
                 suffix = " min" if key in PHASE else " rounds"
                 val = str(s["settings"][key])+suffix
+                c.text(2,y,("› " if i==self.pos else "  ")+LABELS[key],WHITE,bg,w-5-len(val))
                 c.text(w-len(val)-2,y,val,MINT,bg)
             if h >= 17:
-                c.text(2,11,"New lengths take effect on the next timer.",MUTED,limit=w-4)
+                c.text(2,11,"Edits keep elapsed time.",MUTED,limit=w-4)
+                c.text(2,12,"n  Skip from the dashboard",MUTED,limit=w-4)
             hint = [("← →","Adjust"), ("Enter","Type"), ("↑ ↓","Move")]
         elif self.screen == "help":
             c.text(2,3,"Keyboard guide",WHITE)
             keys = [("Space","Start, pause or resume"), ("a / t","Add or view tasks"),
                     ("x","Finish current task"), ("c / s","Timer or history"), ("g / m","Sky or motion"),
-                    ("r / n","Reset or skip break"), ("q","Quit, keep timing")]
+                    ("r / n","Reset or skip phase"), ("q","Quit, keep timing")]
             for i,(key,desc) in enumerate(keys):
                 c.text(2,4+i,key,MINT)
                 c.text(10,4+i,desc,WHITE)
             if h >= 18:
                 c.text(2,12,"Tasks    + / −  set target    e  rename    x  done / reopen",LILAC,limit=w-4)
                 c.text(2,13,"Selecting a task assigns the entire current focus to it.",MUTED,limit=w-4)
-        elif self.screen == "reset":
-            c.text(2,3,"Reset this timer?",WHITE)
-            c.text(2,5,"Elapsed time in this timer will be lost.",MUTED)
-            hint = [("y","Reset"), ("Esc","Cancel")]
+        elif self.screen in ("reset","skip","finish"):
+            if self.screen == "finish":
+                key, minutes = self.pending_setting
+                prompt = "Finish %s now?" % PHASE[key].lower()
+                detail = ("Count %d focus minutes" if key=="focus" else "Set break to %d min") % minutes
+                action = "Finish"
+            elif self.screen == "skip":
+                prompt, detail, action = "Skip this focus?", "No credit. Short break next.", "Skip"
+            else:
+                prompt, detail, action = "Reset this timer?", "Discard time on this timer.", "Reset"
+            c.text(2,3,prompt,WHITE)
+            c.text(2,5,detail,MUTED)
+            hint = [("y",action), ("Esc","Cancel")]
         if self.field:
             label = {"task":"New task", "rename":"Rename task"}.get(self.field, LABELS.get(self.field))
             c.fill(0,h-4,w,3,PANEL)
             c.text(2,h-4,label,MINT,PANEL)
             c.text(2,h-3,clip(self.entry,w-6,tail=True)+"▏",WHITE,PANEL,w-4)
             hint = [("Enter","Save"),("Esc","Cancel")]
+        if c is not outer:
+            x,y = (outer.w-w)//2, (outer.h-h)//2
+            for i in range(2,h-2):
+                outer.rows[y+i][x:x+w] = c.rows[i]
+            c,w,h = outer,outer.w,outer.h
         if self.note:
             c.text(2,h-2,clip(self.note,w-4),GOLD)
         else:
@@ -955,6 +1314,20 @@ class UI:
             c.text(2,h-4,clip(tasks[self.pos]["title"],w-4),WHITE)
             c.text(2,h-3,clip("Target in focus sessions    x   Done or reopen",w-4),MUTED)
 
+    def adjust(self, setting, value=None, delta=0):
+        def update(d, now):
+            amount = value if value is not None else max(1,min(LIMITS[setting],d["settings"][setting]+delta))
+            try:
+                configure(d,{setting:amount},now)
+            except WouldFinish:
+                self.pending_setting = setting, amount
+                self.confirm_clock = d["clock"].copy()
+                raise
+        try:
+            self.store.change(update)
+        except WouldFinish:
+            self.switch("finish",self.pos)
+
     def submit(self):
         if self.field == "task":
             # Add from the dashboard to focus now. In the list, Enter explicitly selects.
@@ -970,7 +1343,7 @@ class UI:
         else:
             if not self.entry.isascii() or not self.entry.isdigit():
                 raise ValueError("Type a whole number.")
-            self.store.change(lambda d,_: configure(d,{self.field:int(self.entry)}))
+            self.adjust(self.field,int(self.entry))
         self.field = None
 
     def key(self, k, s):
@@ -988,7 +1361,10 @@ class UI:
                 self.entry += k
             return True
         if k in ("ESC","q") and self.screen != "home":
-            self.switch("home")
+            if self.screen=="finish":
+                self.switch("settings",self.pos)
+            else:
+                self.switch("home")
         elif k == "m" and self.screen in ("home","atlas"):
             enable = self.force_still or not s["motion"]
             self.force_still = False
@@ -1018,16 +1394,34 @@ class UI:
                 self.confirm_clock = s["clock"].copy()
                 self.switch("reset")
             elif k == "n":
-                self.store.change(skip_break, expected=s["clock"])
-        elif self.screen == "reset" and k == "y":
-            self.store.change(lambda d,_: d.update(clock=idle(d["clock"]["phase"],d["settings"])),
-                              expected=self.confirm_clock)
+                if active_focus(s):
+                    self.confirm_clock = s["clock"].copy()
+                    self.switch("skip")
+                else:
+                    self.store.change(skip_phase, expected=s["clock"])
+        elif self.screen in ("reset","skip","finish") and k == "y":
+            def confirm(d, now):
+                if self.screen=="skip":
+                    skip_phase(d,now)
+                elif self.screen=="finish":
+                    key, value = self.pending_setting
+                    configure(d,{key:value},now,finish=True)
+                else:
+                    d["clock"] = idle(d["clock"]["phase"],d["settings"])
+            self.store.change(confirm,expected=self.confirm_clock)
             self.switch("home")
         elif self.screen == "atlas":
             if k in ("LEFT","h","RIGHT","l"):
-                self.pos = (self.pos+(1 if k in ("RIGHT","l") else -1))%4
-            elif k in ("1","2","3","4"):
+                self.pos = (self.pos+(1 if k in ("RIGHT","l") else -1))%len(STAGES)
+            elif len(k)==1 and "1"<=k<="9" and int(k)<=len(STAGES):
                 self.pos = int(k)-1
+        elif self.screen == "stats":
+            if k in ("LEFT","UP","h","k"):
+                self.pos = min(6,self.pos+1)
+            elif k in ("RIGHT","DOWN","l","j"):
+                self.pos = max(0,self.pos-1)
+            elif k=="0":
+                self.pos = 0
         elif self.screen in ("tasks","settings"):
             items = s["tasks"] if self.screen=="tasks" else list(LIMITS)
             self.pos = max(0,min(self.pos,max(0,len(items)-1)))
@@ -1056,10 +1450,7 @@ class UI:
                     self.field, self.entry = setting,""
                 elif k in ("LEFT","h","RIGHT","l"):
                     delta = 1 if k in ("RIGHT","l") else -1
-                    def adjust(d, _):
-                        value = d["settings"][setting] + delta
-                        configure(d,{setting:max(1,min(LIMITS[setting],value))})
-                    self.store.change(adjust)
+                    self.adjust(setting,delta=delta)
         return True
 
 
@@ -1093,6 +1484,8 @@ class Keyboard:
                 sequence, self.pending = self.pending[:stop+1], self.pending[stop+1:]
                 if sequence == "\033[200~":
                     self.paste = ""
+                elif sequence in ("\033[I","\033[O"):
+                    yield "FOCUS_IN" if sequence.endswith("I") else "FOCUS_OUT"
                 elif sequence[-1] in arrows:
                     yield arrows[sequence[-1]]
             elif self.pending == "\033" and data:
@@ -1110,7 +1503,7 @@ def terminal_mode(fd):
     previous = {sig: signal.signal(sig,stop) for sig in (signal.SIGTERM,signal.SIGHUP)}
     try:
         tty.setcbreak(fd)
-        sys.stdout.write("\033[?1049h\033[?25l\033[?7l\033[?2004h\033[2J")
+        sys.stdout.write("\033[?1049h\033[?25l\033[?7l\033[?2004h\033[?1004h\033[2J")
         sys.stdout.flush()
         yield
     finally:
@@ -1118,7 +1511,7 @@ def terminal_mode(fd):
             signal.signal(sig,handler)
         with contextlib.suppress(termios.error):
             termios.tcsetattr(fd,termios.TCSANOW,old)
-        sys.stdout.write(RESET+"\033[?2004l\033[?7h\033[?25h\033[?1049l")
+        sys.stdout.write(RESET+"\033[?1004l\033[?2004l\033[?7h\033[?25h\033[?1049l")
         sys.stdout.flush()
 
 
@@ -1128,17 +1521,22 @@ def transition(previous, canvas, fraction):
     canvas.rows[edge:] = previous[edge:]
 
 
-def interactive(store, still, blocks=False, showcase=None, preview_count=0):
+def interactive(store, still, blocks=False, showcase=None, preview_count=0, eco=False):
     fd = sys.stdin.fileno()
     app = UI(store, still)
     keyboard = Keyboard()
+    data_version = store.data_version() if store else None
     state = store.current() if store else initial()
+    fps = 4 if eco else FPS
+    focused = True
     tour = showcase == "demo"
     if showcase is not None:
         state["sessions"] = preview_count
         app.switch("atlas", 0 if tour else showcase)
         app.preview = True
         app.tour = tour
+        if tour:
+            app.atlas_motion.duration = 2.3
     previous_rows = []
     previous_screen = app.screen
     wipe_rows = None
@@ -1153,14 +1551,18 @@ def interactive(store, still, blocks=False, showcase=None, preview_count=0):
             tick, now = time.monotonic(), time.time()
             if store and tick >= next_poll:
                 before = state["clock"]
-                state = store.current()
+                version = store.data_version()
+                expired = before["status"] == "running" and now >= before["due"]
+                if expired or version != data_version:
+                    data_version = version
+                    state = store.current()
                 if before["phase"] != state["clock"]["phase"] and before["status"] == "running":
                     sys.stdout.write("\a")
-                next_poll = tick + .35
-            size = shutil.get_terminal_size((80, 24))
-            w, h = max(1,min(180,size.columns)), max(1,min(60,size.lines))
+                    sys.stdout.flush()
+                next_poll = tick + (.35 if focused else 1.)
+            w,h = viewport()
             resized = last_draw is None or last_draw[:2] != (w,h)
-            animated = state["motion"] and not app.force_still
+            animated = focused and state["motion"] and not app.force_still
             if resized or not animated:
                 wipe_rows = None
             elif previous_screen != app.screen:
@@ -1173,8 +1575,11 @@ def interactive(store, still, blocks=False, showcase=None, preview_count=0):
             if tour and sky_time >= next_stage:
                 app.pos = (app.pos + 1) % len(STAGES)
                 next_stage = sky_time + TOUR_SECONDS
-            frame = math.floor(sky_time * FPS) / FPS
-            draw_key = (w,h,frame,int(now),app.screen,app.field,app.entry,app.note,app.pos,
+            frame = math.floor(sky_time * fps) / fps
+            # In idle or still views only repaint on an event, a new day or a clock tick.
+            date_key = date.fromtimestamp(now)
+            draw_key = (w,h,frame,date_key,app.screen,app.field,app.entry,app.note,
+                        bool(app.note and tick >= app.expires),app.pos,
                         state["revision"],state["motion"],app.force_still,remaining(state["clock"],now))
             if draw_key != last_draw or wipe_rows is not None:
                 canvas = app.draw(state,w,h,now,frame,color,blocks)
@@ -1187,16 +1592,13 @@ def interactive(store, still, blocks=False, showcase=None, preview_count=0):
                 if resized:
                     previous_rows = []
                 lines = ["\033[2J"] if resized else []
-                for y, row in enumerate(canvas.rows):
-                    if y < len(previous_rows) and previous_rows[y] == row:
-                        continue
-                    lines.append("\033[%d;1H" % (y+1) + ansi_row(row,color))
+                lines.extend(frame_diff(previous_rows,canvas.rows,color))
                 if lines:
                     sys.stdout.write("".join(lines))
                     sys.stdout.flush()
                 previous_rows = canvas.rows
                 last_draw = draw_key
-            timeout = max(.002, frame + 1/FPS - sky_time - (time.monotonic()-tick)) if moving else .18
+            timeout = max(.005,frame+1/fps-sky_time-(time.monotonic()-tick)) if moving else (.2 if focused else 1.)
             if wipe_rows is not None:
                 timeout = min(timeout,.025)
             if keyboard.pending == "\033" and keyboard.paste is None:
@@ -1211,6 +1613,11 @@ def interactive(store, still, blocks=False, showcase=None, preview_count=0):
                 continue
             for key in keyboard.feed(data):
                 try:
+                    if key in ("FOCUS_IN","FOCUS_OUT"):
+                        focused = key == "FOCUS_IN"
+                        next_poll = 0.
+                        last_tick = time.monotonic()
+                        continue
                     if isinstance(key,tuple):
                         if app.field:
                             app.entry = (app.entry + key[1])[:160]
@@ -1233,15 +1640,18 @@ def interactive(store, still, blocks=False, showcase=None, preview_count=0):
 
 
 def arguments():
-    p = argparse.ArgumentParser(prog="starpomo", description="A focus timer with an evolving sky.",
+    p = argparse.ArgumentParser(prog="starpomo", description=TAGLINE,
                                 epilog="Space starts or pauses, a adds a task, t shows tasks, ? shows shortcuts.")
     p.add_argument("--version",action="version",version="StarPomo "+VERSION)
+    p.add_argument("--eco",action="store_true",help="limit animation to four frames per second")
     p.add_argument("--static",action="store_true",help="freeze the sky and screen transitions")
     p.add_argument("--blocks",action="store_true",help="use block characters for particles")
     sub = p.add_subparsers(dest="cmd")
     sub.add_parser("status",help="show timer and progress")
     sub.add_parser("tasks",help="list tasks, IDs, and targets")
     sub.add_parser("stats",help="show the past seven days")
+    backup = sub.add_parser("backup",help="save a separate copy of your progress")
+    backup.add_argument("path",nargs="?",help="new SQLite file (defaults to your StarPomo backups folder)")
     add = sub.add_parser("add",help="add a task")
     add.add_argument("title",nargs="+")
     add.add_argument("--goal",type=int,default=1,help="target number of focus sessions")
@@ -1250,10 +1660,11 @@ def arguments():
         command = sub.add_parser(key,help=desc)
         command.add_argument("id",type=int)
     config = sub.add_parser("config",help="show or change defaults")
+    config.add_argument("--finish",action="store_true",help="confirm a new duration shorter than elapsed time")
     for key,limit in LIMITS.items():
         unit = "minutes" if key in PHASE else "sessions"
         config.add_argument("--"+key,type=int,metavar="N",help="1–%d %s"%(limit,unit))
-    sub.add_parser("demo",help="watch all four skies without recording progress")
+    sub.add_parser("demo",help="watch every sky without recording progress")
     sky = sub.add_parser("sky",help="watch a sky (use --static for a still)")
     sky.add_argument("stage",nargs="?",choices=[stage[0] for stage in STAGES])
     return p
@@ -1269,7 +1680,7 @@ def show_sky(args, is_tty):
         count = Store().current()["sessions"]
         index = stage_for(count)
     if is_tty and sys.stdin.isatty() and not args.static:
-        interactive(None,False,args.blocks,showcase="demo" if args.cmd=="demo" else index,preview_count=count)
+        interactive(None,False,args.blocks,showcase="demo" if args.cmd=="demo" else index,preview_count=count,eco=args.eco)
         return
     cols,rows = shutil.get_terminal_size((78,26))
     w,h = min(110,max(8,cols-1)),min(30,max(4,rows-4))
@@ -1303,16 +1714,20 @@ def main():
         for task in s["tasks"]:
             mark = "✓" if task["done"] else ("◆" if task["id"] == s["selected"] else "○")
             print("%s  #%d  %s  %d/%d" % (mark,task["id"],task["title"],task["sessions"],task["goal"]))
+    elif args.cmd == "backup":
+        print("Backup saved to",store.backup(args.path))
     elif args.cmd == "stats":
         for i in range(6,-1,-1):
             dt = date.today()-timedelta(days=i)
             record = day_record(s,dt)
             print("%s   %2d sessions   %3d min" % (dt.isoformat(),record["rounds"],record["seconds"]//60))
+        print(daily_note(s,date.today()))
+        print("Streak   %d days" % streak(s,date.today()))
         print("All time   %d sessions   %d min"%(s["sessions"],s["seconds"]//60))
     elif args.cmd == "config":
         changes = {k:getattr(args,k) for k in LIMITS if getattr(args,k) is not None}
         if changes:
-            s = store.change(lambda d,_: configure(d,changes))
+            s = store.change(lambda d,now: configure(d,changes,now,finish=args.finish))
         print(("Focus {focus} min · Short break {short} min · Long break {long} min "
                "after {every} focus sessions · Daily goal {daily}").format(**s["settings"]))
     elif args.cmd == "status" or not (is_tty and sys.stdin.isatty()):
@@ -1322,7 +1737,7 @@ def main():
         print("Today · %d/%d sessions · %d min" % day_summary(s,date.today()))
         print("%s · %d focus sessions · %d min"%(STAGES[stage_for(s["sessions"])][1],s["sessions"],s["seconds"]//60))
     else:
-        interactive(store,args.static,args.blocks)
+        interactive(store,args.static,args.blocks,eco=args.eco)
 
 
 if __name__ == "__main__":
