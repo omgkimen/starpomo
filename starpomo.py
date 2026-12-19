@@ -21,11 +21,12 @@ import tty
 import unicodedata
 import uuid
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 TAGLINE = "A cool, short Pomodoro timer in your terminal."
 STAGES = (
-    ("star", "Lone star", 0),
-    ("planet", "Ringed planet", 1),
+    ("stars", "First light", 0),
+    ("star", "Lone star", 1),
+    ("planet", "Ringed planet", 2),
     ("system", "Solar system", 4),
     ("constellation", "Constellation", 6),
     ("nebula", "Butterfly nebula", 9),
@@ -33,7 +34,9 @@ STAGES = (
     ("blackhole", "Black hole", 24),
     ("merger", "Galaxy merger", 40),
     ("web", "Cosmic web", 64),
+    ("aurora", "Galaxy Aurora", 100),
 )
+ATLAS_KEYS = "1234567890f"
 PHASE = {"focus": "Focus", "short": "Short break", "long": "Long break"}
 LIMITS = {"focus": 180, "short": 90, "long": 120, "every": 12, "daily": 40}
 LABELS = {"focus": "Focus length", "short": "Short break", "long": "Long break",
@@ -341,7 +344,7 @@ def smooth(value):
     return value * value * (3. - 2. * value)
 
 
-@functools.lru_cache(maxsize=128)
+@functools.lru_cache(maxsize=256)
 def tint(color, level):
     gain = .08 + .92 * level / 12
     return tuple(round(dark + (bright - dark) * gain) for dark, bright in zip(BG, color))
@@ -357,6 +360,30 @@ def ellipse(radius, angle, flatten, tilt):
     x = radius * math.cos(angle)
     y = radius * math.sin(angle) * flatten
     return x * math.cos(tilt) - y * math.sin(tilt), x * math.sin(tilt) + y * math.cos(tilt)
+
+
+def first_light(field, t, spread, opacity):
+    # Keep each star's phase and position stable while the whole field spirals in.
+    w, h = field.w, field.h
+    count = min(540, max(18, w*h//14))
+    for i, (u, v, k, a) in enumerate(dust_seeds(count)):
+        pulse = (.5 + .5*math.sin(t*(1.25+1.7*k)+a*math.tau))**3
+        dx, dy = (u-.5)*(w-1), (v-.5)*(h-1)
+        if spread < 1:
+            angle = (1-spread)*(1.7+k)
+            c, s = math.cos(angle)*spread, math.sin(angle)*spread
+            dx, dy = c*dx-2*s*dy, c*dy+s*dx*.5
+        x, y = round((w-1)*.5+dx), round((h-1)*.5+dy)
+        color = (ICE, PEARL, MINT, LILAC, PINK, GOLD)[i%6]
+        bright = i%5 == 0
+        power = opacity*((.66 if bright else .13+.21*k)+pulse*(.63 if bright else .50))
+        field.cell(x,y,power,color)
+        if bright and power > .84 and h >= 6:
+            for sign in (-1,1):
+                ray = (power-.84)*1.9
+                field.cell(x+sign,y,ray,color,"─")
+                field.cell(x,y+sign,ray*.67,color,"│")
+                field.cell(x+2*sign,y,ray*.45,color,"·")
 
 
 def star_particle(index, seed, t):
@@ -660,40 +687,183 @@ def landmarks(field, stage, t, opacity):
         field.flare(0, 0, opacity * 1.12, PEARL)
 
 
+# Ordered from the upper fringe to the bright lower rim of each curtain.
+AURORA_COLORS = ((145,99,241), (217,121,255), (255,139,210), (156,140,255),
+                 (95,154,255), (69,216,255), (56,250,205), (137,255,203), (221,255,228))
+
+
+def moon(field, t, opacity):
+    """A backlit moon drifts across the curtains. An offset disk masks the shadow."""
+    r = min(field.w*.077,field.h*.24)
+    if r < 1.7:
+        return
+    cx,cy = round(field.w*(.79+.055*math.sin(t*.09))),round(field.h*.34)
+    reach = int(r*1.15)
+    for dy in range(-reach//2,reach//2+1):
+        for dx in range(-reach,reach+1):
+            x,y = dx/r,dy/(.49*r)
+            d = math.hypot(x,y)
+            if d>1.08:
+                continue
+            lit = math.hypot(x-.36,y+.18)
+            if d>1:
+                ch,ink,power = ".",ICE,.44
+            elif lit>1:
+                ch,ink,power = ("@" if d<.87 else "#"),PEARL,1.1
+            elif lit>.91:
+                ch,ink,power = "+",GOLD,.85
+            elif d>.90:
+                ch,ink,power = ":",LILAC,.64
+            else:
+                ch,ink,power = " ",BG,.3
+            col,row = cx+dx,cy+dy
+            if 0<=col<field.w and 0<=row<field.h:
+                if opacity>.65:
+                    field.levels[row][col] = -1.
+                field.cell(col,row,power*opacity,ink,ch)
+
+
+def galaxy_band(field, t, opacity):
+    # Foreshortened spiral arms form a tilted band. Stars orbit faster at the core.
+    w,h = field.w,field.h
+    count = min(1460, max(35, w*h//5))
+    for i,(u,v,k,a) in enumerate(dust_seeds(count)):
+        radius = .64*u**1.4
+        angle = (i%3)*math.tau/3 + radius*10 + .55*(v-.5) + t*.17/(radius+.21)
+        dx = radius*math.cos(angle)
+        dy = radius*.13*math.sin(angle)+(k-.5)*(.06+.14*u)
+        x,y = round((.40+dx)*w),round((.61-.37*dx+dy)*h)
+        if y>=h*.83:
+            continue
+        power = opacity*(.26+.45*a+.15*math.sin(t*1.6+k*9)+.33*(1-u))
+        ink = PEARL if u<.16 else (PINK,GOLD,LILAC,ICE)[i%4]
+        field.cell(x,y,power,ink,"*" if power>.88 else ("+" if power>.67 else "."))
+    # Diffraction spikes around the nucleus.
+    for d in range(-4,5):
+        field.cell(round(.4*w)+d,round(.61*h),opacity*(1.34-.19*abs(d)),PEARL,
+                   "*" if d==0 else "-")
+
+
+@functools.lru_cache(maxsize=2)
+def curtain_ramps(blocks):
+    # Quantize light so adjacent columns often share an ANSI color.
+    glyphs = " ..:!|iIYX%#@" if not blocks else " ··░░░▒▒▒▓▓██"
+    return [[(glyphs[i], tint(color,min(12,2*(i//2)+2)), BG)
+             for i in range(len(glyphs))] for color in AURORA_COLORS]
+
+
+def aurora(field, t, opacity):
+    """A sky-wide aurora, a spiral seen edge-on and a luminous planetary limb."""
+    if opacity < .04:
+        return
+    w,h = field.w,field.h
+    for u,v,k,a in dust_seeds(min(240, w*h//32)):
+        x = int(u*w)
+        power = (.22+.64*k+.17*math.sin(t*1.7+a*14))*opacity
+        field.cell(x,int(v*h*.8),power,PEARL if k>.8 else ICE,"+" if power>.85 else ".")
+    # Two slightly offset waves fold back across one another. Trigonometry is
+    # per column. The inner loop only indexes a short character/color ramp.
+    ramps = curtain_ramps(field.canvas.blocks)
+    rows = field.canvas.rows[field.y:field.y+h]
+    limb = "._-=+*#"
+    for x in range(w):
+        u = x/max(1,w-1)
+        phase = u*math.tau
+        bend = math.sin(phase*1.4+t*.38)
+        fold = math.sin(phase*3.5-t*.52+.8*bend)
+        rays = math.sin(x*1.85+t*.64+3*fold)
+        shimmer = .77+.15*math.cos(phase*9+t*1.1)+.08*rays
+        horizon = (.815+.19*(2*u-1)**2)*h
+        edge = min(h-1,int(horizon))
+        for layer in (0,1):
+            if layer:
+                rim = .405+.13*bend+.073*fold
+                power = opacity*shimmer*(.87+.24*math.cos(phase*4+t*.48))
+                hue = 0
+            else:
+                rim = .31-.16*bend+.05*math.cos(phase*2.6+t*.31)
+                power = opacity*shimmer*.86
+                hue = -4
+            base = rim*h
+            length = max(2,h*(.34+.105*math.sin(phase*5+t*.39+layer)+.057*rays))
+            for y in range(max(0,int(base-length)), min(edge,int(base)+2)):
+                q = (base-y)/length
+                light = (1-q if q>=0 else 1+q*length*.88)*power
+                if light > .085 and light >= field.levels[y][x]:
+                    field.levels[y][x] = light
+                    hue_index = max(0,8+hue-int(abs(q)*9))
+                    rows[y][field.x+x] = ramps[hue_index][min(12,int(light*12)+1)]
+        # Soft, antialiased atmosphere with slowly passing bands of cloud below.
+        for y in range(max(0,edge-max(2,h//18)),h):
+            distance = (y+.5-horizon)/max(1,h*.04)
+            if distance < .65:
+                strength = max(.12,1.11-.88*abs(distance))
+                color = ICE if distance<0 else MINT
+                ch = limb[min(6,int(strength*6))]
+            else:
+                wave = math.sin(phase*6+distance*3+t*.35+1.3*math.sin(phase*4-t*.23))
+                strength = .12+.43*(.5+.5*wave)**3
+                color = LILAC if wave>.93 else ICE
+                ch = "=" if strength>.47 else ("-" if strength>.31 else ".")
+            field.cell(x,y,opacity*strength,color,ch)
+    galaxy_band(field,t,opacity)
+    moon(field,t,opacity)
+
+
 def paint_sky(canvas, x, y, w, h, stage, t, count):
     field = Starfield(canvas, x, y, w, h)
     old, blending, age = canvas.motion.sample(stage, t, canvas.still)
     name = STAGES[stage][0]
-    # Keep rendering cost bounded independently of a fullscreen terminal's area.
+    # Limit particle counts on large terminals. The aurora fills the whole grid.
     size = max(32, min(1620, int(field.scale**2*1.18), int(w*h*.94)))
     seeds = dust_seeds(size)
     present = smooth(blending)
-    dust = (present if stage else 0.) + (1-present if old else 0.)
+    origin = STAGES[old][0] if old is not None else None
+    if name == "stars" or origin == "stars":
+        entering = name == "stars"
+        opacity = present if entering else 1-present
+        spread = opacity if "star" in (name,origin) else 1.
+        if spread < 1:
+            opacity = min(1.,spread*4)
+        first_light(field,t,spread,opacity)
+    if name == "aurora" or origin == "aurora":
+        aurora(field,t,present if name == "aurora" else 1-present)
+    bare = (None,"stars","star","aurora")
+    dust = (present if name not in bare else 0.) + (1-present if origin not in bare else 0.)
     if dust:
         for u, v, k, a in seeds[:max(6, len(seeds)//13)]:
             xx, yy = (u-.5)*w/field.scale, (v-.5)*h/(.49*field.scale)
             if name == "blackhole" and xx*xx+yy*yy < .27**2:
                 continue
             field.light(xx, yy, dust*(.21+.085*math.sin(t + k*8)), DUST, "·")
-    target, density = FORMATIONS[name]
-    source, previous_density = FORMATIONS[STAGES[old][0]] if old is not None else (None, 0)
+    target, density = FORMATIONS.get(name,(None,0))
+    source, previous_density = FORMATIONS.get(origin,(None,0))
     limit, previous = int(size*density), int(size*previous_density)
     for index in range(max(limit,previous)):
         seed = seeds[index]
-        px, py, power, color = target(index, seed, t)
-        if source:
+        if target:
+            px, py, power, color = target(index, seed, t)
+        else:
+            px, py, power, color = 0., 0., 0., PEARL
+        if source and target:
             ox, oy, old_power, old_color = source(index, seed, t)
             mix = smooth((blending - seed[1] * .20) / .80)
             arc = math.sin(mix * math.pi) * (seed[2] - .5) * .53
             px, py = ox+(px-ox)*mix+arc, oy+(py-oy)*mix-arc*.65
             power = (old_power if index<previous else 0.)*(1-mix) + (power if index<limit else 0.)*mix
             color = old_color if mix < .5 else color
+        elif source:
+            px, py, power, color = source(index, seed, t)
+            power *= 1-present
+        elif origin:
+            power *= present
         elif age < 1.1:
             power *= .45+.55*smooth((age - seed[1]*.6)/.5)
         field.light(px, py, power, color)
     if source:
         landmarks(field, old, t, 1-present)
-    landmarks(field, stage, t, present)
+    if target:
+        landmarks(field, stage, t, present)
     if name == "web":
         # Each additional round lights a pulse along a filament.
         for i in range(min(80, max(0, count-STAGES[stage][2]))):
@@ -701,7 +871,7 @@ def paint_sky(canvas, x, y, w, h, stage, t, count):
             field.light(xx, yy, .99*present, WHITE, "+")
     if 0 <= canvas.burst < 2:
         celebrate(field, canvas.burst)
-    if name in ("star","blackhole"):
+    if name in ("stars","star","blackhole","aurora"):
         return
     # A comet crosses diagonally every few seconds, with a finite, fading tail.
     cycle = int((t + 1.1) / 6.5)
@@ -1085,7 +1255,7 @@ def atlas_panel(c, s, stage, frame, preview, tour):
     info = clip(info,w-2)
     c.text((w-len(info))//2,y+1,info,color)
     if h >= 20:
-        step = max(3,min(10,(w-6)//(len(STAGES)-1)))
+        step = max(2,min(10,(w-6)//(len(STAGES)-1)))
         start = (w-1-step*(len(STAGES)-1))//2
         for i in range(len(STAGES)):
             x = start+i*step
@@ -1095,9 +1265,10 @@ def atlas_panel(c, s, stage, frame, preview, tour):
             c.text(x,h-3, "◆" if i==stage else ("●" if unlocked else "○"),
                    WHITE if i==stage else (MINT if unlocked else MUTED))
     if w>=65:
-        c.text(2,3,"Tour" if tour else ("Preview" if preview else "Sky atlas"),MUTED)
+        label = "Tour" if tour else ("Preview" if preview else "Sky atlas")
+        c.text(0,3,"  "+label+"  ",MUTED)
         number = "%02d / %02d"%(stage+1,len(STAGES))
-        c.text(w-2-len(number),3,number,MUTED)
+        c.text(w-4-len(number),3,"  "+number+"  ",MUTED)
 
 
 def stats_panel(c, s, today, offset=0):
@@ -1171,7 +1342,7 @@ class UI:
         self.force_still = still
         self.motion = SkyMotion()
         self.atlas_motion = SkyMotion(1.12)
-        self.preview = self.tour = False
+        self.preview = self.tour = self.immersive = False
         self.screen = "home"
         self.pos = 0
         self.field = None
@@ -1185,6 +1356,7 @@ class UI:
 
     def switch(self, name, pos=0):
         self.screen, self.pos = name, pos
+        self.immersive = False
         self.field, self.note = None, ""
 
     def tell(self, message):
@@ -1201,6 +1373,9 @@ class UI:
             c.text(0, 0, "StarPomo   "+clock_text(remaining(s["clock"], now)), MINT)
             c.text(0, 2, "Enlarge to 32 × 14", MUTED)
             c.text(0, 3, "Space timer    q quit", MUTED)
+            return c
+        if self.screen == "atlas" and self.immersive:
+            c.art(0,0,w,h,self.pos,frame,max(s["sessions"],STAGES[self.pos][2]))
             return c
         if self.screen == "home":
             if self.previous_sessions is not None and s["sessions"] > self.previous_sessions and not still:
@@ -1223,7 +1398,7 @@ class UI:
         hint = [("Esc","Back")]
         if self.screen == "atlas":
             atlas_panel(c,s,self.pos,frame,self.preview,self.tour)
-            hint = [("← →","Browse"), ("1–%d"%len(STAGES),"Jump"), ("m","Motion"), ("q","Close")]
+            hint = [("← →","Browse"), ("z","Fullscreen"), ("1–9 0 f","Jump"), ("m","Motion"), ("q","Close")]
         elif self.screen == "tasks":
             self.task_panel(c, s)
             hint = [("a","Add"), ("x","Done"), ("+/-","Goal"), ("e","Rename"), ("Enter","Select"), ("↑ ↓","Move")]
@@ -1411,10 +1586,12 @@ class UI:
             self.store.change(confirm,expected=self.confirm_clock)
             self.switch("home")
         elif self.screen == "atlas":
-            if k in ("LEFT","h","RIGHT","l"):
+            if k == "z":
+                self.immersive = not self.immersive
+            elif k in ("LEFT","h","RIGHT","l"):
                 self.pos = (self.pos+(1 if k in ("RIGHT","l") else -1))%len(STAGES)
-            elif len(k)==1 and "1"<=k<="9" and int(k)<=len(STAGES):
-                self.pos = int(k)-1
+            elif len(k)==1 and k in ATLAS_KEYS:
+                self.pos = ATLAS_KEYS.index(k)
         elif self.screen == "stats":
             if k in ("LEFT","UP","h","k"):
                 self.pos = min(6,self.pos+1)
@@ -1527,7 +1704,7 @@ def interactive(store, still, blocks=False, showcase=None, preview_count=0, eco=
     keyboard = Keyboard()
     data_version = store.data_version() if store else None
     state = store.current() if store else initial()
-    fps = 4 if eco else FPS
+    default_fps = 4 if eco else FPS
     focused = True
     tour = showcase == "demo"
     if showcase is not None:
@@ -1575,6 +1752,13 @@ def interactive(store, still, blocks=False, showcase=None, preview_count=0, eco=
             if tour and sky_time >= next_stage:
                 app.pos = (app.pos + 1) % len(STAGES)
                 next_stage = sky_time + TOUR_SECONDS
+            fps = default_fps
+            if moving:
+                stage = app.pos if app.screen=="atlas" else stage_for(state["sessions"])
+                if STAGES[stage][0] == "aurora":
+                    # A dense sky sends more ink per frame. Bound its refresh rate
+                    # separately from the clock and keyboard on large displays.
+                    fps = min(fps, max(2, min(10, 60000//(w*h))))
             frame = math.floor(sky_time * fps) / fps
             # In idle or still views only repaint on an event, a new day or a clock tick.
             date_key = date.fromtimestamp(now)

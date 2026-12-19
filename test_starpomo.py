@@ -98,13 +98,13 @@ class StarPomoTest(unittest.TestCase):
 
     def test_all_formations_and_long_breaks(self):
         s = sp.initial()
-        for n in range(1,66):
+        for n in range(1,102):
             sp.toggle(s,0)
             sp.settle(s,1500)
             self.assertEqual(s["clock"]["phase"],"short" if n%4 else "long")
-            self.assertEqual(sp.stage_for(s["sessions"]),sum(n>=t for t in (1,4,6,9,12,24,40,64)))
+            self.assertEqual(sp.stage_for(s["sessions"]),sum(n>=t for t in (1,2,4,6,9,12,24,40,64,100)))
             sp.skip_phase(s,1600)
-        self.assertEqual(s["sessions"],65)
+        self.assertEqual(s["sessions"],101)
 
     def test_live_edit_preserves_elapsed_and_task(self):
         s=sp.initial()
@@ -196,12 +196,79 @@ class StarPomoTest(unittest.TestCase):
             self.assertEqual(sp.stage_for(threshold),i)
             if threshold:
                 self.assertEqual(sp.stage_for(threshold-1),i-1)
-            self.ui.key(str(i+1),s)
+            self.ui.key("1234567890f"[i],s)
             self.assertEqual(self.ui.pos,i)
             self.ui.draw(s,94,26,0,0)
             frames=[self.ui.draw(s,94,26,0,t).rows for t in (3,4)]
             self.assertNotEqual(*frames,msg=name)
         self.assertEqual(s["sessions"],0)
+
+    def test_first_light_contracts_into_lone_star(self):
+        motion = sp.SkyMotion(2)
+        def draw(index,t):
+            canvas = sp.Canvas(122,34,motion=motion)
+            canvas.art(0,0,122,34,index,t,0)
+            return {(x,y) for y,row in enumerate(canvas.rows)
+                    for x,cell in enumerate(row) if cell[0]!=" "}
+        outer = lambda cells: sum(abs(x-61)>42 for x,y in cells)
+        stars = draw(0,0)
+        self.assertGreater(outer(stars),20)
+        self.assertEqual(draw(1,0),stars)
+        self.assertGreater(outer(stars),outer(draw(1,1)))
+        self.assertIn((60,16),draw(1,2))
+        self.assertEqual(outer(draw(1,3)),0)
+
+    def test_aurora_fullscreen_and_offset(self):
+        state = sp.initial()
+        self.ui.key("g",state)
+        self.ui.key("0",state)
+        self.assertEqual(sp.STAGES[self.ui.pos][0],"web")
+        self.ui.key("f",state)
+        self.ui.key("z",state)
+        self.assertTrue(self.ui.immersive)
+        for w,h in [(32,14),(80,24),(188,50),(249,72)]:
+            canvas = self.ui.draw(state,w,h,0,5)
+            rows = [sp.ansi_row(row,False) for row in canvas.rows]
+            self.assertNotIn("StarPomo",rows[0])
+            self.assertTrue(all(len(line)==w for line in rows))
+            self.assertGreater(sum(len(line.replace(" ","")) for line in rows),w*h*.4)
+            self.assertTrue(any("*" in line for line in rows))
+            self.assertTrue(rows[-1].strip())
+        self.ui.key("z",state)
+        self.assertIn("StarPomo",sp.ansi_row(self.ui.draw(state,80,24,0,6).rows[0],False))
+        self.ui.key("z",state)
+        self.ui.key("q",state)
+        self.assertFalse(self.ui.immersive)
+        self.assertEqual(state["sessions"],0)
+        for h in (1,3,10,50):
+            c = sp.Canvas(84,h+2,blocks=True)
+            c.art(2,1,80,h,10,4,100)
+            for row in (c.rows[0],c.rows[-1]):
+                self.assertEqual(sp.ansi_row(row,False)," "*84)
+            for row in c.rows:
+                self.assertEqual(sp.ansi_row(row[:2]+row[-2:],False),"    ")
+
+    def test_sky_unlocks_and_preview_fade(self):
+        for before,unlock in [(0,"Lone star"),(1,"Ringed planet"),(63,"Cosmic web"),(99,"Galaxy Aurora")]:
+            state=sp.initial()
+            state["sessions"]=before
+            sp.toggle(state,0)
+            sp.settle(state,1500)
+            self.assertEqual(state["last"],"Unlocked "+unlock)
+        self.ui.switch("atlas",9)
+        self.ui.draw(state,96,30,0,0)
+        self.ui.key("RIGHT",state)
+        frames=[self.ui.draw(state,96,30,0,t).rows for t in (1,1.5,3)]
+        self.assertNotEqual(frames[0],frames[1])
+        self.assertNotEqual(frames[1],frames[2])
+        self.ui.key("RIGHT",state)
+        self.assertEqual(self.ui.pos,0)
+        self.ui.draw(state,96,30,0,3)
+        self.ui.draw(state,96,30,0,3.4)
+        self.ui.force_still=True
+        frozen = self.ui.draw(state,96,30,0,4)
+        self.assertTrue(frozen.still)
+        self.assertEqual(frozen.rows, self.ui.draw(state,96,30,5,4).rows)
 
     def test_terminal_diff_and_focus_events(self):
         keys=sp.Keyboard()

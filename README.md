@@ -2,7 +2,7 @@
 
 A cool, short Pomodoro timer in your terminal.
 
-Start with one star. Each focus session takes you closer to a new sky. It's like leveling in a videogame.
+Watch a sky full of stars come together as one after your first focus session. Each focus session takes you closer to a new sky. It's like leveling in a videogame.
 
 ![StarPomo running in a terminal with animated skies and a seven-day focus chart](preview.gif)
 
@@ -48,7 +48,7 @@ Press **c** and select a setting with **↑ ↓**. Press **Enter**, type a new v
 | **e** in Tasks | Edit the highlighted task name |
 | **x** | Finish a task. Press **x** in Tasks to reopen it. |
 | **s** | Compare days with **← →**. Press **0** to jump to today. |
-| **g** | Explore the sky atlas with the arrow keys or **1** through **9** |
+| **g** | Explore the sky atlas with the arrow keys. Press **z** for a full-screen sky |
 | **m** | Toggle animation |
 | **?** | Show shortcuts |
 | **Esc** | Cancel an edit or go back |
@@ -64,17 +64,21 @@ The dashboard tracks today's session goal. Press **s** for a seven-day chart of 
 
 | Level | Sky | Completed sessions | Preview |
 | --- | --- | ---: | --- |
-| 1 | Lone star | 0 | `starpomo sky star` |
-| 2 | Ringed planet | 1 | `starpomo sky planet` |
-| 3 | Solar system | 4 | `starpomo sky system` |
-| 4 | Constellation | 6 | `starpomo sky constellation` |
-| 5 | Butterfly nebula | 9 | `starpomo sky nebula` |
-| 6 | Spiral galaxy | 12 | `starpomo sky galaxy` |
-| 7 | Black hole | 24 | `starpomo sky blackhole` |
-| 8 | Galaxy merger | 40 | `starpomo sky merger` |
-| 9 | Cosmic web | 64 | `starpomo sky web` |
+| 1 | First light | 0 | `starpomo sky stars` |
+| 2 | Lone star | 1 | `starpomo sky star` |
+| 3 | Ringed planet | 2 | `starpomo sky planet` |
+| 4 | Solar system | 4 | `starpomo sky system` |
+| 5 | Constellation | 6 | `starpomo sky constellation` |
+| 6 | Butterfly nebula | 9 | `starpomo sky nebula` |
+| 7 | Spiral galaxy | 12 | `starpomo sky galaxy` |
+| 8 | Black hole | 24 | `starpomo sky blackhole` |
+| 9 | Galaxy merger | 40 | `starpomo sky merger` |
+| 10 | Cosmic web | 64 | `starpomo sky web` |
+| 11 | Galaxy Aurora | 100 | `starpomo sky aurora` |
 
-The tour and previews never award sessions. Extra sessions light up more of the web. Use `starpomo --eco` for four animation frames per second, `starpomo --static` for a still sky or `starpomo --blocks` for chunky particles. Animation pauses when the terminal reports a loss of focus. The timer keeps running.
+Press **1** through **9** to jump to those skies, **0** for Cosmic web or **f** for Galaxy Aurora. Press **z** to hide the controls and fill your terminal, then **z** again to bring them back. If a timer is running, it keeps counting down. The tour and previews never award sessions.
+
+Watch a crescent moon drift across the aurora, with a galaxy spinning above the curve of a planet, with `starpomo sky aurora`. Use `starpomo --eco` for up to four animation frames per second, `starpomo --static` for a still sky or `starpomo --blocks` for chunky particles. Animation pauses when the terminal reports a loss of focus. The timer keeps running.
 
 ## Work across tabs
 
