@@ -2,15 +2,14 @@
 
 A cool, short Pomodoro timer in your terminal.
 
-Start with one star. Each focus session takes you closer to a new sky. Keep your task, timer and daily goal on screen while you work.
+Start with one star. Each focus session takes you closer to a new sky. It's like leveling in a videogame.
 
 ![StarPomo running in a terminal with animated skies and a seven-day focus chart](preview.gif)
 
-The preview uses sample tasks and skips ahead between sessions. StarPomo draws each frame with terminal characters. The app runs offline with Python's standard library.
+The preview uses sample tasks and skips ahead between sessions.
 
 ## Try it
 
-Use Python 3.9 or newer on macOS or Linux with a UTF-8 terminal. Try 80 columns by 24 rows or go fullscreen. The compact view fits 32 by 14.
 
 ```sh
 git clone https://github.com/omgkimen/starpomo.git
